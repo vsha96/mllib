@@ -24,3 +24,22 @@ spec = do
       (predict tree x_test0) `shouldBe` [0]
       (predict tree x_test1) `shouldBe` [1, 2]
       (predict tree x_test2) `shouldBe` [3]
+
+    it "predicts the majority class when all feature values are equal" $ do
+      let samples = replicate 3 (vector [5])
+          model = fitDecisionTree treeSetup samples [0, 0, 1]
+      predict model samples `shouldBe` [0, 0, 0]
+
+    it "finds a separating feature even when another feature is constant" $ do
+      let targets = [0, 0, 1, 1]
+          check rows = do
+            let samples = map vector rows
+                model = fitDecisionTree treeSetup samples targets
+            predict model samples `shouldBe` targets
+      check [[5, 0], [5, 0], [5, 1], [5, 1]]
+      check [[0, 5], [0, 5], [1, 5], [1, 5]]
+
+    it "separates adjacent Doubles when their midpoint rounds to the lower value" $ do
+      let samples = map vector [[1], [1 + encodeFloat 1 (-52)]]
+          model = fitDecisionTree treeSetup samples [0, 1]
+      predict model samples `shouldBe` [0, 1]
