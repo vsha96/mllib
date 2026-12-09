@@ -53,7 +53,9 @@ module Mllib.Tree.Decision
 import Mllib.Types
 import Mllib.Utils.Features (countFeatures)
 
-import Data.List (sortOn)
+import Data.List (minimumBy, sortOn)
+import Data.Maybe (mapMaybe)
+import Data.Ord (comparing)
 import System.Random (randomR, randomRs)
 
 
@@ -71,8 +73,8 @@ data DecisionTreeParams = DecisionTreeParams
                                   --   to split a node
     , minSamplesLeaf  :: !Int     -- ^ The minimum number of samples required 
                                   --   to be at a leaf
-    , maxFeatures     :: !Int     -- ^ The number of features to consider 
-                                  --   when looking for the best split
+    , maxFeatures     :: !Int     -- ^ The number of features to try first.
+                                  --   Try the rest if none can split the node.
     }
   deriving Show
 
@@ -217,86 +219,48 @@ computeImpurity criteria uniqueClasses (lgroup, rgroup) =
 
 
 
--- | Possible splits with decision tree params
--- Returns list of tuples with left and right groups respectively
-possibleSplitsWithParams
-    :: DecisionTreeParams
-    -> [a]         -- ^ given list
-    -> [([a],[a])]
-possibleSplitsWithParams params list = 
-  let
-    minLen = minSamplesLeaf params
-    len = length list
-  in
-    [ splitAt i list 
-        | i <- [1..(len - 1)]
-        , i >= minLen
-        , (len - i) >= minLen
-    ]
+type Sample = (Vector R, Int)
 
--- | Find the best split by feature at index according to tree params
--- It sorts vectors with labels before computing impurity
--- Returns tuple of impurity and split
-findBestSplitByFeatureWithParams
-    :: Int   -- ^ index of feature
-    -> DecisionTreeParams -- ^ tree params
-    -> [Int] -- ^ class names
-    -> [Vector R]   -- ^ vectors
-    -> [Int] -- ^ labels
-    -> (Double    -- ^ gini's impurity
-       , Int      -- ^ index of feature by which vectors were sorted
-       ,([(Vector R, Int)] , [(Vector R, Int)]) 
-                  -- ^ split or two groups where element is (vector, label)
-       ) 
-findBestSplitByFeatureWithParams index params uniqueClasses x y =
-  let
-    xLists = map toList x -- transform vectors to lists
-    -- TODO: look in HMatrix package:
-    --   can we avoid transformation via `atIndex` or `!` ?
-    zLists = sortOn ((!! index) . fst) (zip xLists y) -- packing transformed vecs with labels and sort
-    zVecs  = map (\ (x, label) -> (fromList x, label)) zLists -- transform sorted lists to vectors
-  in
-    (\(imp, split) -> (imp, index, split)) $ -- add information about index
-    head $ -- taking minimum as (minImpurityValue, split)
-    -- TODO: if there are several equal values then choose random
-    sortOn fst $ -- sort by impurity value
-    zip -- packing impurity value and split
-      (map
-        (computeImpurity gini uniqueClasses) 
-        (possibleSplitsWithParams params zVecs))
-      (possibleSplitsWithParams params zVecs)
+data Split = Split
+    { splitImpurity :: Double
+    , splitFeature  :: Int
+    , splitBorder   :: R
+    , splitGroups   :: ([Sample], [Sample])
+    }
 
--- | Get value from split for node condition of the tree
-computeBorder
-    :: (Double    -- ^ gini's impurity
-       , Int      -- ^ index of feature by which vectors were sorted
-       ,([(Vector R, Int)] , [(Vector R, Int)]) -- ^ split or two groups where element is (vector, label)
-       ) 
-    -> R -- ^ border for predicate
-computeBorder (_, index, (lgroup, rgroup)) = (lastLeftValue + firstRightValue) / 2
+-- | Keep the midpoint when it separates the groups under the prediction rule.
+-- Rounding or overflow can move it outside (left, right].
+splitThreshold :: R -> R -> R
+splitThreshold left right
+    | left < midpoint && midpoint <= right = midpoint
+    | otherwise = right
   where
-    lastLeftValue   = (!!index) $ toList $ fst $ last lgroup
-    firstRightValue = (!!index) $ toList $ fst $ head rgroup
+    midpoint = (left + right) / 2
 
--- | Make splits for spicific features of vectors
--- according to decision tree params
-makeBestSplitsForFeatures
-    :: DecisionTreeParams -- ^ tree parameters
-    -> [Int]      -- ^ class names
-    -> [Int]      -- ^ list of feature indices
-    -> [Vector R] -- ^ vectors
-    -> [Int]      -- ^ labels
-    -> [(Double   -- ^ gini's impurity
-       , Int      -- ^ index of feature by which vectors were sorted
-       ,([(Vector R, Int)] , [(Vector R, Int)]) -- ^ split or two groups where element is (vector, label)
-       )] -- ^ list of splits for each feature
-makeBestSplitsForFeatures params uniqueClasses indices x y  
-    -- TODO: if there are several equal values then choose random
-    = sortOn 
-        (\(imp, index, split) -> imp) -- sort by impurity value
-        [findBestSplitByFeatureWithParams i params uniqueClasses x y | i <- indices]
-
-
+bestSplitForFeature :: DecisionTreeParams -> [Int] -> [Sample] -> Int -> Maybe Split
+bestSplitForFeature params classNames samples index =
+    case candidates of
+        [] -> Nothing
+        splits -> Just (minimumBy (comparing splitImpurity) splits)
+  where
+    -- NaNs follow the right branch of every threshold, just like positive infinity.
+    featureValue (v, _)
+        | isNaN value = 1 / 0
+        | otherwise = value
+      where
+        value = toList v !! index
+    ordered = sortOn featureValue samples
+    values = map featureValue ordered
+    count = length ordered
+    minLeaf = minSamplesLeaf params
+    candidates =
+        [ Split (computeImpurity gini classNames groups) index (splitThreshold left right) groups
+        | (i, left, right) <- zip3 [1..] values (drop 1 values)
+        , i >= minLeaf
+        , count - i >= minLeaf
+        , left < right
+        , let groups = splitAt i ordered
+        ]
 
 -- | Get a classification label by majority vote
 mode
@@ -373,29 +337,22 @@ generateFeatures params prevIndex dimension
     | otherwise
         = error "ERR: generateFeatures: maxFeatures > dimension of vector"
 
--- | Make split according to decision tree params and feature index of previous split
-makeSplit
-    :: DecisionTreeParams -- ^ tree parameters
-    -> Int        -- ^ feature index of previous split
-    -> [Int]      -- ^ class names
-    -> [Vector R] -- ^ vectors
-    -> [Int]      -- ^ labels
-    -> (Double    -- ^ gini's impurity
-       , Int      -- ^ index of feature by which vectors were sorted
-       ,([(Vector R, Int)] , [(Vector R, Int)]) -- ^ split or two groups where element is (vector, label)
-       ) -- ^ split
-makeSplit params prevIndex uniqueClasses x y 
-    | randomSplitter params 
-        = chooseRandomElem 
-            (makeBestSplitsForFeatures params uniqueClasses features x y) 
-            (rGen params)
-    | otherwise 
-        = head
-            (makeBestSplitsForFeatures params uniqueClasses features x y)
+-- | Try the sampled features first. If none can split this node, try the rest.
+makeSplit :: DecisionTreeParams -> Int -> [Int] -> [Vector R] -> [Int] -> Maybe Split
+makeSplit params prevIndex classNames x y =
+    case mapMaybe bestSplit sampled of
+        [] -> choose (mapMaybe bestSplit remaining)
+        splits -> choose splits
   where
-    gen      = rGen params
     dimension = size $ head x
-    features = generateFeatures params prevIndex dimension
+    sampled = generateFeatures params prevIndex dimension
+    remaining = filter (`notElem` sampled) [0..dimension - 1]
+    bestSplit = bestSplitForFeature params classNames (zip x y)
+    choose [] = Nothing
+    choose splits
+        | randomSplitter params =
+            Just (chooseRandomElem (sortOn splitImpurity splits) (rGen params))
+        | otherwise = Just (minimumBy (comparing splitImpurity) splits)
 
 -- | Main internal function from `fitDecisionTree`
 -- Builds decision tree node or leaf according to stop conditions
@@ -406,44 +363,34 @@ buildDecisionTree
     -> [Vector R]         -- ^ List of vectors
     -> [Int]              -- ^ Labels of vectors
     -> DecisionTree
-buildDecisionTree params curDepth prevIndex x y 
-    | checkStopCond params curDepth x y = 
-        DecisionTreeLeaf
-            { params = params
-
-            , currentDepth = curDepth
-            , vectorNumber = length x
-            , classesNumber = classesNumber
-            , classes = classes
-
-            , classLabel = mode classes y
-
-            , vectors = x
-            , labels = y
-            }
-    | otherwise = 
-        DecisionTreeNode
-            { params = params
-
-            , currentDepth = curDepth
-            , vectorNumber = length x
-            , classesNumber = classesNumber
-            , classes = classes
-
-            , featureIndex = index
-            , nodeCondition = computeBorder split
-
-            , subForest = 
-                (buildDecisionTree params (succ curDepth) index xLeft  yLeft
-                ,buildDecisionTree params (succ curDepth) index xRight yRight)
-            }
+buildDecisionTree params curDepth prevIndex x y
+    | checkStopCond params curDepth x y = leaf
+    | otherwise = maybe leaf buildNode (makeSplit params prevIndex classes x y)
   where
     (classesNumber, classes) = countFeatures y
-    split = makeSplit params prevIndex classes x y
-    (_, index, (lGroup, rGroup)) = split
-    (xLeft, yLeft) = unzip lGroup
-    (xRight, yRight) = unzip rGroup
-
+    leaf = DecisionTreeLeaf
+        { params = params
+        , currentDepth = curDepth
+        , vectorNumber = length x
+        , classesNumber = classesNumber
+        , classes = classes
+        , classLabel = mode classes y
+        , vectors = x
+        , labels = y
+        }
+    buildNode Split{splitFeature, splitBorder, splitGroups = (left, right)} =
+        DecisionTreeNode
+            { params = params
+            , currentDepth = curDepth
+            , vectorNumber = length x
+            , classesNumber = classesNumber
+            , classes = classes
+            , featureIndex = splitFeature
+            , nodeCondition = splitBorder
+            , subForest = (child left, child right)
+            }
+      where
+        child = uncurry (buildDecisionTree params (succ curDepth) splitFeature)
 
 
 -- | ===================================
